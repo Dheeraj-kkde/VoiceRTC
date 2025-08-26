@@ -27,25 +27,20 @@ app.get("/session", async (_req, res) => {
       const apiKey = process.env.AZURE_OPENAI_API_KEY;
       const apiVersion =
         process.env.AZURE_OPENAI_API_VERSION || "2024-10-01-preview";
-      const deployment =
-        process.env.AZURE_OPENAI_REALTIME_DEPLOYMENT ||
-        "gpt-4o-realtime-preview";
+      const deployment = process.env.AZURE_OPENAI_REALTIME_DEPLOYMENT;
 
-      if (!base || !apiKey) {
+      if (!base || !apiKey || !deployment) {
         return res.status(500).json({ error: "Missing AZURE_OPENAI_* envs" });
       }
 
-      // 1) Create ephemeral session (Azure: header is api-key, not Bearer)
+      // Create ephemeral session. IMPORTANT: in Azure, pass your **deployment name** in `model`.
       const r = await fetch(
         `${base}/openai/realtime/sessions?api-version=${apiVersion}`,
         {
           method: "POST",
-          headers: {
-            "api-key": apiKey,
-            "Content-Type": "application/json",
-          },
+          headers: { "api-key": apiKey, "Content-Type": "application/json" },
           body: JSON.stringify({
-            model: "gpt-4o-realtime-preview",
+            model: deployment, // <-- deployment name, NOT the base model id
             voice,
             modalities: ["audio", "text"],
             instructions,
@@ -61,40 +56,40 @@ app.get("/session", async (_req, res) => {
       const data = await r.json();
       if (!r.ok) return res.status(r.status).json(data);
 
-      // 2) Tell the client which WebRTC URL to POST its SDP to
+      // Tell the client where to POST the SDP (Azure WebRTC URL uses deployment in the query)
       const webrtc_url = `${base}/openai/realtime?api-version=${apiVersion}&deployment=${encodeURIComponent(
         deployment
       )}`;
       return res.json({ ...data, webrtc_url });
-    } else {
-      // ---------- OpenAI Platform ----------
-      const model =
-        process.env.REALTIME_MODEL || "gpt-4o-realtime-preview-2024-12-17";
-      const r = await fetch("https://api.openai.com/v1/realtime/sessions", {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${process.env.OPENAI_API_KEY}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          model,
-          voice,
-          modalities: ["audio", "text"],
-          instructions,
-          turn_detection: {
-            type: "server_vad",
-            create_response: true,
-            interrupt_response: true,
-          },
-        }),
-      });
-      const data = await r.json();
-      if (!r.ok) return res.status(r.status).json(data);
-      const webrtc_url = `https://api.openai.com/v1/realtime?model=${encodeURIComponent(
-        model
-      )}`;
-      return res.json({ ...data, webrtc_url });
     }
+
+    // ---------- OpenAI Platform (non-Azure) ----------
+    const model =
+      process.env.REALTIME_MODEL || "gpt-4o-realtime-preview-2024-12-17";
+    const r = await fetch("https://api.openai.com/v1/realtime/sessions", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${process.env.OPENAI_API_KEY}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        model,
+        voice,
+        modalities: ["audio", "text"],
+        instructions,
+        turn_detection: {
+          type: "server_vad",
+          create_response: true,
+          interrupt_response: true,
+        },
+      }),
+    });
+    const data = await r.json();
+    if (!r.ok) return res.status(r.status).json(data);
+    const webrtc_url = `https://api.openai.com/v1/realtime?model=${encodeURIComponent(
+      model
+    )}`;
+    return res.json({ ...data, webrtc_url });
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: "Failed to create ephemeral session" });
