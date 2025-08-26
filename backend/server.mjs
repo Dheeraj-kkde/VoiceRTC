@@ -3,47 +3,60 @@ import express from "express";
 import cors from "cors";
 
 const app = express();
-const port = process.env.PORT || 8787;
-
 app.use(cors({ origin: true }));
 app.use(express.json({ limit: "1mb" }));
 
+const PORT = process.env.PORT || 8787;
+const ENDPOINT = (process.env.AZURE_OPENAI_ENDPOINT || "").replace(/\/$/, "");
+const API_KEY = process.env.AZURE_OPENAI_API_KEY;
+const API_VERSION =
+  process.env.AZURE_OPENAI_API_VERSION || "2024-10-01-preview";
+const DEPLOYMENT = process.env.AZURE_OPENAI_REALTIME_DEPLOYMENT;
+const VOICE = process.env.REALTIME_VOICE || "verse";
+const INSTRUCTIONS =
+  process.env.REALTIME_INSTRUCTIONS ||
+  "You are a helpful, concise assistant. Keep answers short.";
+
+if (!ENDPOINT || !API_KEY || !DEPLOYMENT) {
+  console.error(
+    "Missing AZURE envs. Check .env for AZURE_OPENAI_ENDPOINT / API_KEY / REALTIME_DEPLOYMENT"
+  );
+}
+
 app.get("/healthz", (_, res) => res.send("ok"));
 
-const isAzure =
-  (process.env.PROVIDER || "").toLowerCase() === "azure" ||
-  !!process.env.AZURE_OPENAI_ENDPOINT;
+// Debug helper: list your deployments to confirm the exact name
+app.get("/debug/azure/deployments", async (_req, res) => {
+  try {
+    const r = await fetch(
+      `${ENDPOINT}/openai/deployments?api-version=${API_VERSION}`,
+      {
+        headers: { "api-key": API_KEY },
+      }
+    );
+    const data = await r.json();
+    res.status(r.ok ? 200 : r.status).json(data);
+  } catch (e) {
+    res.status(500).json({ error: String(e) });
+  }
+});
 
+// Ephemeral session for WebRTC
 app.get("/session", async (_req, res) => {
   try {
-    const voice = process.env.REALTIME_VOICE || "verse";
-    const instructions =
-      process.env.REALTIME_INSTRUCTIONS ||
-      "You are a helpful, concise assistant. Keep answers short.";
-
-    if (isAzure) {
-      // ---------- Azure OpenAI ----------
-      const base = (process.env.AZURE_OPENAI_ENDPOINT || "").replace(/\/$/, "");
-      const apiKey = process.env.AZURE_OPENAI_API_KEY;
-      const apiVersion =
-        process.env.AZURE_OPENAI_API_VERSION || "2024-10-01-preview";
-      const deployment = process.env.AZURE_OPENAI_REALTIME_DEPLOYMENT;
-
-      if (!base || !apiKey || !deployment) {
-        return res.status(500).json({ error: "Missing AZURE_OPENAI_* envs" });
-      }
-
-      // Create ephemeral session. IMPORTANT: in Azure, pass your **deployment name** in `model`.
+    // Some Azure stacks accept either deployment name OR base model id in the session body.
+    // We try your deployment name first; if 404, we try the base model id.
+    const tryCreate = async (modelValue) => {
       const r = await fetch(
-        `${base}/openai/realtime/sessions?api-version=${apiVersion}`,
+        `${ENDPOINT}/openai/realtime/sessions?api-version=${API_VERSION}`,
         {
           method: "POST",
-          headers: { "api-key": apiKey, "Content-Type": "application/json" },
+          headers: { "api-key": API_KEY, "Content-Type": "application/json" },
           body: JSON.stringify({
-            model: deployment, // <-- deployment name, NOT the base model id
-            voice,
+            model: modelValue, // deployment name first; fallback to base id if needed
+            voice: VOICE,
             modalities: ["audio", "text"],
-            instructions,
+            instructions: INSTRUCTIONS,
             turn_detection: {
               type: "server_vad",
               create_response: true,
@@ -52,50 +65,33 @@ app.get("/session", async (_req, res) => {
           }),
         }
       );
-
       const data = await r.json();
-      if (!r.ok) return res.status(r.status).json(data);
+      return { ok: r.ok, status: r.status, data };
+    };
 
-      // Tell the client where to POST the SDP (Azure WebRTC URL uses deployment in the query)
-      const webrtc_url = `${base}/openai/realtime?api-version=${apiVersion}&deployment=${encodeURIComponent(
-        deployment
-      )}`;
-      return res.json({ ...data, webrtc_url });
+    // 1) deployment name (RECOMMENDED)
+    let session = await tryCreate(DEPLOYMENT);
+    // 2) fallback to base model id if Azure replies 404
+    if (!session.ok && String(session.status) === "404") {
+      session = await tryCreate(
+        process.env.AZURE_OPENAI_REALTIME_MODEL || "gpt-4o-realtime-preview"
+      );
     }
+    if (!session.ok) return res.status(session.status).json(session.data);
 
-    // ---------- OpenAI Platform (non-Azure) ----------
-    const model =
-      process.env.REALTIME_MODEL || "gpt-4o-realtime-preview-2024-12-17";
-    const r = await fetch("https://api.openai.com/v1/realtime/sessions", {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${process.env.OPENAI_API_KEY}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        model,
-        voice,
-        modalities: ["audio", "text"],
-        instructions,
-        turn_detection: {
-          type: "server_vad",
-          create_response: true,
-          interrupt_response: true,
-        },
-      }),
-    });
-    const data = await r.json();
-    if (!r.ok) return res.status(r.status).json(data);
-    const webrtc_url = `https://api.openai.com/v1/realtime?model=${encodeURIComponent(
-      model
-    )}`;
-    return res.json({ ...data, webrtc_url });
+    const webrtc_url =
+      `${ENDPOINT}/openai/realtime?api-version=${API_VERSION}` +
+      `&deployment=${encodeURIComponent(DEPLOYMENT)}`;
+
+    res.json({ ...session.data, webrtc_url });
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: "Failed to create ephemeral session" });
   }
 });
 
-app.listen(port, () => {
-  console.log(`Realtime backend on http://localhost:${port}`);
+app.listen(PORT, () => {
+  console.log(`[server] Azure Realtime ready on http://localhost:${PORT}`);
+  console.log("[server] endpoint:", ENDPOINT);
+  console.log("[server] deployment:", DEPLOYMENT);
 });
